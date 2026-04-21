@@ -1,0 +1,286 @@
+---
+title: 'GEOG 4403/5403: Space-Time Analytics'
+author: "Stefan Wagner"
+subtitle: 'Final Project'
+output:
+  html_document:
+    css: lab.css
+---
+
+```{r setup, include=FALSE}
+# Setup the environment
+library(knitr)
+knitr::opts_chunk$set(fig.align='center',fig.width=10, fig.height=6, fig.path='Figs/',  warning=FALSE, echo=TRUE, eval=TRUE, message=FALSE)
+
+knitr::opts_chunk$set(
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6,
+  fig.path = "Figs/",
+  warning = FALSE,
+  message = FALSE,
+  echo = TRUE,
+  eval = TRUE
+)
+
+r = getOption("repos")
+r["CRAN"] = "http://cran.us.r-project.org"
+options(repos = r)
+```
+
+Loading Libraries
+
+```{r}
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(gstat)
+library(sp)
+library(spacetime)
+library(lubridate)
+library(xts)
+library(tidyr)
+library(tibble)
+```
+
+Initializing Google Earth Engine 
+
+```{r}
+library(reticulate)
+reticulate::use_python("C:\\Users\\stefa\\miniconda3\\envs\\rgee\\python.exe", required = TRUE)
+library(rgee)
+
+ee$Initialize()
+
+```
+
+## Data preprocessing
+
+1. SNOTEL SWE data
+
+```{r}
+library(readxl)
+
+snotel_station_location <- read_excel("SNOTEL_LocationData.xlsx")
+
+snotel_2526 <- read_excel("SNOTEL_2526_Data.xlsx")
+snotel_2425 <- read_excel("SNOTEL_2425_Data.xlsx")
+snotel_2324 <- read_excel("SNOTEL_2324_Data.xlsx")
+```
+
+2. MOD1OA1 data 
+never was integrated into the analysis but was used as a visualization nonetheless
+
+```{r}
+start_date <- "2024-11-1"
+end_date   <- "2025-4-1"
+
+states <- ee$FeatureCollection("TIGER/2018/States") 
+colorado <- states$filter(ee$Filter$eq("NAME", "Colorado"))$geometry()
+
+Map$centerObject(colorado, 6)
+
+dataset <- ee$ImageCollection('MODIS/061/MOD10A1')$
+  filter(ee$Filter$date(start_date, end_date))
+
+snowCover <- dataset$select('NDSI_Snow_Cover')$median()$clip(colorado) # https://github.com/r-spatial/rgee
+
+snowCoverVis <- list(
+  min = 0,
+  max = 100,
+  palette = c('black', 'cyan', 'darkblue', 'white')
+)
+
+Map$setCenter(-41.13, 76.35, 3)
+Map$addLayer(snowCover, snowCoverVis, 'Snow Cover')
+
+```
+
+## Data analysis
+
+Plotting station locations
+
+```{r}
+library(mapdata)
+library(maps)
+library(geojsonio)
+library(tigris) 
+
+co_sf <- states(cb = TRUE) %>%
+  filter(NAME == "Colorado") # pull state
+counties <- counties(state = "CO", cb = TRUE) # pull counties
+
+station_sf <- st_as_sf(snotel_station_location, coords = c("lon", "lat"))
+st_crs(station_sf) = 4326
+
+counties <- st_transform(counties, st_crs(co_sf))
+station_sf <- st_transform(station_sf, st_crs(co_sf))
+
+ggplot()+
+  geom_sf(data = co_sf, fill = "white", color = "black")+
+  geom_sf(data = counties, color = "grey7")+
+  geom_sf(data = station_sf, color = "red")
+```
+
+
+
+Visualizing snow water equivalent
+
+```{r}
+snotel_2324_renames <- snotel_2324 %>%
+  rename(Date = "Date",Station= "Station Name",Station_Id = "Station Id", SWE  = "Snow Water Equivalent (in) Start of Day Values") %>%
+  mutate(Date = as.Date(Date), season = "2023-24")
+
+snotel_2425_renames <- snotel_2425 %>%
+  rename(Date = "Date", Station= "Station Name", Station_Id = "Station Id", SWE  = "Snow Water Equivalent (in) Start of Day Values") %>%
+  mutate(Date = as.Date(Date), season = "2024-25")
+
+snotel_2526_renames <- snotel_2526 %>%
+  rename(Date = "Date", Station = "Station Name", Station_Id = "Station Id", SWE  = "Snow Water Equivalent (in) Start of Day Values") %>%
+  mutate(Date = as.Date(Date), season = "2025-26")
+
+snotel_all <- bind_rows(snotel_2324_renames, snotel_2425_renames, snotel_2526_renames)
+
+snotel_summary <- snotel_all %>%
+  group_by(Date, season) %>%
+  summarise(mean_SWE  = mean(SWE, na.rm = TRUE), sd_SWE = sd(SWE, na.rm = TRUE))
+
+ggplot(snotel_summary, aes(x = Date, y = mean_SWE, color = season, fill = season)) +
+  geom_line(linewidth = 1.3) + 
+  labs(title = "Colorado Mean Snow Water Equivalent", x = "Date", y = "Mean SWE (in)") +
+  theme(legend.position = "bottom")
+```
+
+
+We are going to need to do a join of the data in order to analyze both snow water equivalent (SWE) as well as the station location data at the same time. Only then can we pick a snow day and build our variogram.
+
+```{r}
+library(stringr)
+names(snotel_station_location)
+names(snotel_all)
+
+# I want to merge on station names, but station names in the location data appear station (1) a new variable was created 
+
+snotel_location_clean <- snotel_station_location %>%
+  mutate(site_name_clean = str_trim(str_to_lower(str_remove_all(site_name, " \\(.*"))))
+
+snotel_all_clean <- snotel_all %>%
+  mutate(station_clean = str_to_lower(str_trim(Station)))
+
+snotel_join <- snotel_all_clean %>%
+  left_join(snotel_location_clean, by = c("station_clean" = "site_name_clean")) %>% # variogram wont work with n/a's in location data
+  filter(!is.na(lat), !is.na(lon))
+
+sum(is.na(snotel_join$lat))
+```
+
+## Space Time-Kriging
+Note - most syntax was taken from Space-Time Kriging lab
+
+
+```{r}
+target_dates <- as.Date(c("2024-02-15","2025-02-15","2026-02-15"))
+
+swe_df <- snotel_join %>%
+  filter(Date %in% target_dates) %>%
+  select(station_clean, Date, SWE) %>%
+  pivot_wider(names_from = Date, values_from = SWE)
+
+swe_mat <- as.data.frame(swe_df)
+rownames(swe_mat) <- swe_mat$station_clean
+swe_mat <- swe_mat[, -1]
+swe <- as.matrix(swe_mat)
+
+# I ran into cannot "derive coordinates from non-numeric matrix"
+# credit to: https://stackoverflow.com/questions/25835643/replace-missing-values-with-column-mean
+# which is supposedly statistical malpractice by replacing missing values with the mean of a column but I could not figure out a workaround that did not include something like this
+swe[is.na(swe)] <- mean(swe, na.rm = TRUE)
+
+pts <- snotel_location_clean %>%
+  filter(site_name_clean %in% rownames(swe)) %>%
+  mutate(lon = as.numeric(lon), lat = as.numeric(lat))
+
+coordinates(pts) <- ~lon + lat # pts to spatialpointsdataframe
+proj4string(pts) <- CRS("+proj=longlat +datum=WGS84")
+
+pts <- spTransform(pts, CRS("+proj=utm +zone=13 +datum=WGS84 +units=m +no_defs"))
+
+swe.data <- stConstruct(swe, space = list(values = 1:ncol(swe)), time = target_dates, SpatialObj = pts, interval = TRUE)
+
+co_sp <- as(co_sf, "Spatial")
+
+grd <- spsample(co_sp, 20000, type = "regular")
+grd <- SpatialPixels(grd)
+grd <- spTransform(grd, CRS("+proj=utm +zone=13 +datum=WGS84 +units=m +no_defs"))
+
+tgrd <- xts(1:3, target_dates)
+pred.grd <- STF(grd, tgrd)
+
+swe.df <- STFDF(sp = swe.data@sp, time = index(swe.data@time), data = data.frame(values = swe.data@data$values))
+
+n <- 2
+empVgm <- variogram(values ~ 1, swe.df, width = 40000, cutoff = 400000, tlags = 0:n) # lag by year so instead of something like 10 like in lab, we just account for 3 years
+
+sepVgm <- vgmST("separable", space = vgm(1, "Exp", 100000, 0.1), time = vgm(1, "Exp", 1, 0.1), sill = 1)
+
+plot(empVgm)
+
+st_krig <- krigeST(values ~ 1, swe.df, pred.grd, sepVgm)
+
+stplot(st_krig)
+```
+Evaluation metrics
+
+```{r}
+observed <- swe.df@data$values
+predicted <- st_krig@data$var1.pred
+
+getRMSE <- function(observed, predicted) {
+  sqrt(mean((predicted - observed)^2, na.rm=TRUE))
+} # function taken from week 9 lab
+
+getMAE <- function(observed, predicted) {
+  mean(abs(predicted - observed), na.rm=TRUE)
+}
+
+getRMSE(observed = observed, predicted = predicted)
+getMAE(observed = observed, predicted = predicted)
+```
+
+
+
+# All Sources:
+https://stackoverflow.com/questions/25835643/replace-missing-values-with-column-mean
+
+learning about SWE - https://weathergeeks.org/snow-water-equivalent-swe-why-inches-of-snow-isnt-enough-to-know-water-content/
+
+MODIS (never used) - https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD10A1
+
+station data - https://nsidc.org/data/data-access-tool/MOD10A1/versions/61
+
+how to clip tigerline state data to derived geometry from rgee - https://github.com/r-spatial/rgee
+
+gee Colorado boundary - https://developers.google.com/earth-engine/datasets/catalog/TIGER_2018_States
+
+using rownames for columns - https://www.rdocumentation.org/packages/textshape/versions/1.7.5/topics/column_to_rownames
+
+Most labs from weeks 6 through about 12 were consulted for syntax or specific function usage
+
+## Documentation
+stringr - https://github.com/rstudio/cheatsheets/blob/main/strings.pdf and https://stringr.tidyverse.org/
+- https://stringr.tidyverse.org/reference/str_trim.html
+- https://stringr.tidyverse.org/reference/str_remove.html
+- https://stringr.tidyverse.org/reference/case.html
+
+tidyr - https://tidyr.tidyverse.org/reference/pivot_wider.html
+- kriging takes wider dataframe so I used this to transition raw data to 'wider' dataframe
+
+spacetime - https://www.rdocumentation.org/packages/spacetime/versions/1.3-3
+
+tigris - https://github.com/walkerke/tigris
+
+changing dates into standard format - https://www.rdocumentation.org/packages/base/versions/3.6.2/topics/as.Date
+
+xts - https://www.rdocumentation.org/packages/xts/versions/0.14.2
+
